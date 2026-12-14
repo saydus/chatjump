@@ -135,7 +135,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSTableViewDataSource, NSTa
         field.drawsBackground = false
         field.focusRingType = .none
         field.font = .systemFont(ofSize: 22, weight: .light)
-        field.placeholderString = "Find a chat in Claude, ChatGPT or Codex…"
+        field.placeholderString = "Find a chat in Claude, ChatGPT, Codex or Amp…"
         field.delegate = self
         field.cell?.usesSingleLineMode = true
 
@@ -208,7 +208,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSTableViewDataSource, NSTa
         status.stringValue = "refreshing…"
         collectQueue.async {
             let items = ClaudeDesktopCollector.collect() + ChatGPTDesktopCollector.collect() + ChromeCollector.collect()
-                + CodexCollector.collect()
+                + CodexCollector.collect() + AmpCollector.collect()
             DispatchQueue.main.async {
                 self.allItems = items
                 self.jevCache = [:]
@@ -245,7 +245,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSTableViewDataSource, NSTa
         debounce?.cancel()
 
         if q.isEmpty {
-            // Sidebar order for Claude and ChatGPT, then Codex threads by recency.
+            // Sidebar order for Claude and ChatGPT, then Codex and Amp threads by recency.
             shown = allItems.map { ($0, "") }
             status.stringValue = allItems.isEmpty ? (AXIsProcessTrusted() ? "" : "needs Accessibility") : "\(allItems.count) chats"
             render(); return
@@ -368,6 +368,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSTableViewDataSource, NSTa
         let bundle: String = switch source {
         case .claude: ClaudeDesktopCollector.bundleID
         case .chatgpt, .codex: ChatGPTDesktopCollector.bundleID
+        case .amp: AmpCollector.bundleID
         case .chrome: "com.google.Chrome"
         }
         let img = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle).map { NSWorkspace.shared.icon(forFile: $0.path) }
@@ -451,7 +452,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try? AXDump.dump(bundleID: id).write(to: dir.appendingPathComponent("ax-\(name).txt"), atomically: true, encoding: .utf8)
             }
             let sources: [(String, () -> [ChatItem])] = [("Claude", ClaudeDesktopCollector.collect), ("ChatGPT", ChatGPTDesktopCollector.collect),
-                                                         ("Chrome", ChromeCollector.collect), ("Codex", { CodexCollector.collect() })]
+                                                         ("Chrome", ChromeCollector.collect), ("Codex", { CodexCollector.collect() }), ("Amp", { AmpCollector.collect() })]
             for (name, collect) in sources {
                 let items = collect()
                 summary += "\n== \(name): \(items.count)\n" + items.prefix(40).map { "  \($0.title)  |  \($0.detail)  ||  \(($0.lastExchange ?? "-").prefix(120))" }.joined(separator: "\n") + "\n"

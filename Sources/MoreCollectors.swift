@@ -243,3 +243,126 @@ enum Ago {
         return f.string(from: date)
     }
 }
+
+// MARK: - Amp threads (from the `amp` CLI, which is already signed in), opened in the Amp app
+
+/// Amp keeps threads on its servers, so they come from `amp threads list --json`. Each thread's messages are
+/// exported once per change into a small local JSONL cache (Claude transcript shape), so last messages and
+/// full-content search work the same way as for Claude Code and Codex.
+enum AmpCollector {
+    static let bundleID = "com.ampcode.amp.macos"
+    private static let exportQueue = DispatchQueue(label: "chatjump.amp-export", qos: .utility)
+    private static var exporting: Set<String> = []
+    private static let lock = NSLock()
+
+    static var cacheDir: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/ChatJump/amp")
+    }
+
+    static func cli() -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return ["\(home)/.local/bin/amp", "\(home)/.amp/bin/amp", "/opt/homebrew/bin/amp", "/usr/local/bin/amp"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    static func collect(maxAgeDays: Double = 30, limit: Int = 60) -> [ChatItem] {
+        guard let amp = cli(), let data = run(amp, ["threads", "list", "--json", "--limit", "\(limit)"], timeout: 10),
+              let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+        let cutoff = Date().addingTimeInterval(-maxAgeDays * 86400)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+        var stale: [(String, Date)] = []
+        let items: [ChatItem] = list.compactMap { t in
+            guard let id = t["id"] as? String, id.hasPrefix("T-"),
+                  let updated = (t["updated"] as? String).flatMap(isoDate), updated > cutoff else { return nil }
+            let title = (t["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled thread"
+            let item = ChatItem(source: .amp, title: String(title.prefix(140)), detail: "Thread", recency: updated) {
+                open(id)
+            }
+            let file = cacheDir.appendingPathComponent("\(id).jsonl")
+            let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if FileManager.default.fileExists(atPath: file.path) {
+                let tail = Transcripts.tail(of: file, format: .claude)
+                item.lastExchange = tail.exchange
+                item.transcript = (file, .claude)
+            }
+            if mtime < updated { stale.append((id, updated)) }
+            return item
+        }
+        refresh(stale.prefix(12), amp: amp)
+        return items
+    }
+
+    /// Opens the thread in the Amp app when it is installed, otherwise on ampcode.com in the browser.
+    static func open(_ id: String) {
+        guard let url = URL(string: "https://ampcode.com/threads/\(id)") else { return }
+        if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Exports changed threads in the background; the next refresh picks up their messages.
+    private static func refresh<S: Sequence>(_ threads: S, amp: String) where S.Element == (String, Date) {
+        for (id, updated) in threads {
+            lock.lock(); let busy = !exporting.insert(id).inserted; lock.unlock()
+            if busy { continue }
+            exportQueue.async {
+                defer { lock.lock(); exporting.remove(id); lock.unlock() }
+                guard let data = run(amp, ["threads", "export", id], timeout: 30),
+                      let thread = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                let file = cacheDir.appendingPathComponent("\(id).jsonl")
+                try? jsonl(from: thread).write(to: file, options: .atomic)
+                try? FileManager.default.setAttributes([.modificationDate: updated], ofItemAtPath: file.path)
+            }
+        }
+    }
+
+    /// Keeps only what people and the agent wrote (text blocks), dropping tool calls and tool output.
+    static func jsonl(from thread: [String: Any]) -> Data {
+        var lines: [[String: Any]] = []
+        if let title = thread["title"] as? String { lines.append(["customTitle": title]) }
+        for m in thread["messages"] as? [[String: Any]] ?? [] {
+            guard let role = m["role"] as? String, role == "user" || role == "assistant" else { continue }
+            let texts = (m["content"] as? [[String: Any]] ?? []).compactMap { b -> [String: Any]? in
+                guard b["type"] as? String == "text", let t = b["text"] as? String,
+                      !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return ["type": "text", "text": t]
+            }
+            guard !texts.isEmpty else { continue }
+            var line: [String: Any] = ["type": role, "message": ["role": role, "content": texts]]
+            if let at = m["createdAt"] as? String { line["timestamp"] = at }
+            lines.append(line)
+        }
+        var out = Data()
+        for l in lines {
+            if let d = try? JSONSerialization.data(withJSONObject: l) { out.append(d); out.append(0x0A) }
+        }
+        return out
+    }
+
+    /// Runs a command and returns its stdout, or nil if it fails or takes longer than `timeout` seconds.
+    static func run(_ path: String, _ args: [String], timeout: TimeInterval) -> Data? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        env["NO_COLOR"] = "1"
+        p.environment = env
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        var data = Data()
+        let reader = DispatchGroup()
+        reader.enter()
+        DispatchQueue.global().async { data = out.fileHandleForReading.readDataToEndOfFile(); reader.leave() }
+        do { try p.run() } catch { return nil }
+        let deadline = Date().addingTimeInterval(timeout)
+        while p.isRunning && Date() < deadline { usleep(20_000) }
+        if p.isRunning { p.terminate(); return nil }
+        reader.wait()
+        return p.terminationStatus == 0 ? data : nil
+    }
+}
