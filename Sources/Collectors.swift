@@ -4,7 +4,7 @@ import ApplicationServices
 /// One chat the launcher can jump to.
 final class ChatItem {
     enum Source: String {
-        case claude = "Claude", chatgpt = "ChatGPT", codex = "Codex", chrome = "Chrome"
+        case claude = "Claude", chatgpt = "ChatGPT", codex = "Codex", amp = "Amp", chrome = "Chrome"
     }
 
     let source: Source
